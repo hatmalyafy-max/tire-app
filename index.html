@@ -3257,15 +3257,27 @@ function renderExtras() {
     '<div class="x-hint">' + esc(t("extraHint")) + "</div>" +
     '<div class="btn-row"><button type="button" class="btn btn-ghost" onclick="closeExtra()">' + esc(t("cancel")) + '</button><button type="button" class="btn btn-primary" onclick="addExtra()">' + esc(t("extraDo")) + "</button></div>";
 }
-async function saveExtras(plate) {   /* returns how many failed */
+function newGroupId() { return "g" + Date.now().toString(36) + Math.random().toString(36).slice(2, 6); }
+async function copyPhotoForExtra() {   /* every extra service keeps its own copy of the car photo, so deleting one record never removes another's photo */
+  if (!lastPhotoUp || !lastPhotoUp.path) return null;
+  try {
+    const dst = "services/" + Date.now() + "_x" + Math.random().toString(36).slice(2, 6) + ".jpg";
+    const { error } = await withTimeout(db.storage.from("service-photos").copy(lastPhotoUp.path, dst), 15000);
+    if (error) { console.warn("[extra photo] copy failed:", error.message); return null; }
+    const { data } = db.storage.from("service-photos").getPublicUrl(dst);
+    return data && data.publicUrl ? { url: data.publicUrl, path: dst } : null;
+  } catch (e) { console.warn("[extra photo] copy failed:", e); return null; }
+}
+async function saveExtras(plate, grp) {   /* returns how many failed */
   if (svcMode !== "tyre" || !svcExtras.length) return 0;
   let failed = 0;
   for (const x of svcExtras) {
-    const meta = { mode: "service", frontTyreId: null, frontSize: null, frontQty: 0, frontSources: [], rearTyreId: null, rearSize: null, rearQty: 0, rearSources: [], serviceType: x.type, specialNote: "" };
+    const cp = await copyPhotoForExtra();
+    const meta = { mode: "service", grp: grp || null, frontTyreId: null, frontSize: null, frontQty: 0, frontSources: [], rearTyreId: null, rearSize: null, rearQty: 0, rearSources: [], serviceType: x.type, specialNote: "", photoPath: cp ? cp.path : undefined };
     const flags = { front_left: x.positions.includes("front_left"), front_right: x.positions.includes("front_right"), rear_left: x.positions.includes("rear_left"), rear_right: x.positions.includes("rear_right") };
     const { error } = await db.from("transactions").insert(Object.assign({
       tyre_size: "-", plate_number: plate, repair_type: null, tyre_condition: null,
-      notes: packTransactionNotes("", meta), operator: currentUser.username, photo_url: null, quantity: x.qty || x.positions.length || 1, brand: null }, flags));
+      notes: packTransactionNotes("", meta), operator: currentUser.username, photo_url: cp ? cp.url : null, quantity: x.qty || x.positions.length || 1, brand: null }, flags));
     if (error) { console.error("[extra service]", error); failed++; }
   }
   return failed;
@@ -3373,16 +3385,26 @@ async function plateViaServer(dataUrl) {
   if (data && data.error) { const e = new Error(data.error); e.code = data.error; throw e; }
   return (data && data.plate) || "NONE";
 }
-async function plateViaTesseract(dataUrl) {
-  const T = await loadTesseract();
-  const res = await T.recognize(dataUrl, "eng");
-  return extractPlate(res && res.data && res.data.text) || "NONE";
+async function plateViaTesseract(dataUrl) {   /* last resort only (server unreachable): 15 s limit, worker always stopped */
+  let worker = null, dead = false;
+  const run = (async () => {
+    const T = await loadTesseract();
+    const w = await T.createWorker("eng");
+    if (dead) { try { w.terminate(); } catch (_) {} throw Object.assign(new Error("timeout"), { code: "timeout" }); }
+    worker = w;
+    const res = await w.recognize(dataUrl);
+    return extractPlate(res && res.data && res.data.text) || "NONE";
+  })();
+  try { return await withTimeout(run, 15000); }
+  finally { dead = true; if (worker) { try { worker.terminate(); } catch (_) {} } }
 }
 /* returns the plate text, or "NONE"; throws only when BOTH readers failed (e.code = why the server failed) */
 async function readPlate(dataUrl) {
   ocrReason = "";
-  try { const p = await plateViaServer(dataUrl); if (p && p !== "NONE") return p; }
-  catch (e) { ocrReason = (e && e.code) || "server"; console.warn("Plate server failed -> Tesseract:", ocrReason); }
+  let serverOk = false;
+  try { serverOk = true; const p = await plateViaServer(dataUrl); if (p && p !== "NONE") return p; }
+  catch (e) { serverOk = false; ocrReason = (e && e.code) || "server"; console.warn("Plate server failed -> Tesseract:", ocrReason); }
+  if (serverOk) return "NONE";   /* the server read the photo normally and found no plate: do not start the heavy in-browser reader (it froze phones) */
   try { return await plateViaTesseract(dataUrl); }
   catch (e2) { console.warn("Tesseract failed:", e2); const e = new Error("ocr"); e.code = ocrReason || "ocr"; throw e; }
 }
@@ -3437,16 +3459,23 @@ function dataUrlToBlob(dataUrl) {
 }
 async function uploadServicePhoto(dataUrl, plate) {
   if (!dataUrl) return null;
-  try {
-    const { blob, mime } = dataUrlToBlob(dataUrl);
-    const ext = mime.split("/")[1] || "jpg";
-    const safePlate = (plate || "vehicle").replace(/[^A-Z0-9_-]/gi, "_");
-    const path = "services/" + Date.now() + "_" + safePlate + "." + ext;
-    const { error } = await db.storage.from("service-photos").upload(path, blob, { contentType: mime, upsert: false });
-    if (error) { console.warn("Photo upload skipped:", error.message); return null; }
-    const { data } = db.storage.from("service-photos").getPublicUrl(path);
-    return { url: (data && data.publicUrl) || null, path };
-  } catch (e) { console.warn("Photo upload failed:", e); return null; }
+  let blob, mime;
+  try { ({ blob, mime } = dataUrlToBlob(dataUrl)); } catch (e) { console.warn("Photo decode failed:", e); return null; }
+  const ext = mime.split("/")[1] || "jpg";
+  const safePlate = (plate || "vehicle").replace(/[^A-Z0-9_-]/gi, "_");
+  const path = "services/" + Date.now() + "_" + safePlate + "." + ext;   /* same path on every attempt + upsert = a retry can never leave a duplicate */
+  for (let i = 0; i < 3; i++) {
+    try {
+      const { error } = await withTimeout(db.storage.from("service-photos").upload(path, blob, { contentType: mime, upsert: true }), 20000);
+      if (!error) {
+        const { data } = db.storage.from("service-photos").getPublicUrl(path);
+        return { url: (data && data.publicUrl) || null, path };
+      }
+      console.warn("Photo upload attempt " + (i + 1) + " failed:", error.message);
+    } catch (e) { console.warn("Photo upload attempt " + (i + 1) + " failed:", e && e.code === "timeout" ? "timeout" : e); }
+    await new Promise((r) => setTimeout(r, 700 * (i + 1)));
+  }
+  return null;
 }
 async function fetchInventoryForSize(key) {
   if (key.length >= 7) {
@@ -3492,24 +3521,55 @@ function setSaving(on) {
   const b = document.getElementById("svc-save-btn");
   b.disabled = on; if (svcMode) b.textContent = t(on ? "saving" : MODE_CFG[svcMode].save);
 }
+let lastPhotoUp = null, failedPhotoJob = null;
+/* job = { txId, plate, notes, meta, dataUrl, up }: uploads the photo (if not uploaded yet) and links it to the record; true on success */
+async function attachPhotoCore(job) {
+  if (!job.up) {
+    const up = await uploadServicePhoto(job.dataUrl, job.plate);
+    if (!up || !up.url) return false;
+    job.up = up;
+  }
+  const next = Object.assign({}, job.meta, { photoPath: job.up.path || extractStoragePathFromUrl(job.up.url) });
+  for (let i = 0; i < 3; i++) {
+    const { error } = await db.from("transactions").update({ photo_url: job.up.url, notes: packTransactionNotes(job.notes, next) }).eq("id", job.txId);
+    if (!error) return true;
+    console.warn("Photo link attempt " + (i + 1) + " failed:", error);
+    await new Promise((r) => setTimeout(r, 500 * (i + 1)));
+  }
+  return false;
+}
 async function attachPhoto(txId, plate, notes, meta) {
+  lastPhotoUp = null;
   if (!svcPhoto) return true;
-  const up = await uploadServicePhoto(svcPhoto, plate);
-  if (!up || !up.url) return false;
-  const next = Object.assign({}, meta, { photoPath: up.path || extractStoragePathFromUrl(up.url) });
-  const { error } = await db.from("transactions").update({ photo_url: up.url, notes: packTransactionNotes(notes, next) }).eq("id", txId);
-  return !error;
+  const job = { txId, plate, notes, meta, dataUrl: svcPhoto, up: null, shareId: null };
+  const ok = await attachPhotoCore(job);
+  if (ok) { lastPhotoUp = job.up; failedPhotoJob = null; } else failedPhotoJob = job;   /* the photo stays in memory so it can be sent again */
+  return ok;
+}
+async function retryFailedPhoto() {
+  const job = failedPhotoJob; if (!job) return;
+  toast(t("photoRetrying"));
+  const ok = await attachPhotoCore(job);
+  if (!ok) { toastAction(t("photoWarn"), t("photoRetry"), retryFailedPhoto); return; }
+  failedPhotoJob = null; tdShareCache.clear();
+  toast(t("photoRetryOk"));
+  try { await loadToday(true); } catch (_) {}
+  if (job.shareId) autoShareService(job.shareId);
 }
 async function finishSave(msgKey, photoOk, shareId) {
   if ((msgKey === "orderSaved" || msgKey === "damagedSaved") && photoOk !== false) toastAction(t(msgKey), t("hubView"), () => hubGoto(msgKey === "damagedSaved" ? "damaged" : "orders"));   /* STEP 5 */
-  else toast(t(photoOk === false ? "photoWarn" : msgKey));
+  else if (photoOk === false) {
+    if (failedPhotoJob) failedPhotoJob.shareId = shareId || null;
+    toastAction(t("photoWarn"), t("photoRetry"), retryFailedPhoto);
+    clearTimeout(toastTimer); toastTimer = setTimeout(() => document.getElementById("toast").classList.remove("show", "act"), 20000);
+  } else toast(t(msgKey));
   closeSmartForm(true);
   document.getElementById("size-search").value = ""; document.getElementById("size-clear").style.display = "none";
   document.getElementById("size-results").innerHTML = "";
   await loadInventoryCache();
   loadDashboard();
   const tdP = loadToday(true);   /* V2-STEP 4 */
-  if (shareId) { try { await tdP; } catch (_) {} autoShareService(shareId); }   /* open the share sheet right after saving */
+  if (shareId && photoOk !== false) { try { await tdP; } catch (_) {} autoShareService(shareId); }   /* open the share sheet right after saving (after a failed photo it opens when the retry succeeds) */
 }
 
 /* ===== V2-STEP 5: Two Different Sizes (R2) ===== */
@@ -3671,25 +3731,25 @@ async function saveTwoSizes(plate, noteRaw) {
   const rRes = svcWh ? planManual(rFresh, svcRear.key, svcTake.r, rq) : planFulfillment(rFresh, svcRear.key, rq, svcRear.preferredId);
   if (!rRes.enough) { toast(t("notEnough", { qty: rRes.totalAvailable, size: svcRear.size })); return; }
   const src = (r) => r.plan.map((x) => ({ id: x.id, location: x.location, qty: x.take }));
-  const meta = { mode: "two_sizes", frontTyreId: fRes.plan[0].id, frontSize: svcSel.size, frontQty: fq, frontSources: src(fRes),
+  const grp = newGroupId();
+  const meta = { mode: "two_sizes", grp, frontTyreId: fRes.plan[0].id, frontSize: svcSel.size, frontQty: fq, frontSources: src(fRes),
     rearTyreId: rRes.plan[0].id, rearSize: svcRear.size, rearQty: rq, rearSources: src(rRes), serviceType: null, specialNote: "" };
-  const { data: tx, error: txErr } = await db.from("transactions").insert(Object.assign({
-    tyre_size: svcSel.size, plate_number: plate, repair_type: svcRepair || null, tyre_condition: svcCondition,
-    notes: packTransactionNotes(noteRaw, meta), operator: currentUser.username, photo_url: null, quantity: fq + rq, brand: fRes.plan[0].brand }, positionFlags())).select().single();
+  /* record + both sizes' stock deduction in ONE database transaction */
+  const { data: tx, error: txErr } = await db.rpc("save_tyre_change", {
+    p_tx: Object.assign({
+      tyre_size: svcSel.size, plate_number: plate, repair_type: svcRepair || null, tyre_condition: svcCondition,
+      notes: packTransactionNotes(noteRaw, meta), operator: currentUser.username, quantity: fq + rq, brand: fRes.plan[0].brand }, positionFlags()),
+    p_sources: fRes.plan.concat(rRes.plan).map((p) => ({ id: p.id, qty: p.take })) });
+  if (txErr && String(txErr.message).includes("INSUFFICIENT_STOCK")) { toast(t("stockChanged")); return; }
   if (txErr || !tx) throw txErr || new Error(t("saveFailed"));
-  const applied = [];
-  try {
-    for (const p of fRes.plan.concat(rRes.plan)) { await updateInventoryQty(p.id, Math.max(0, p.currentQty - p.take)); applied.push(p); }
-  } catch (stockErr) {
-    await db.from("transactions").delete().eq("id", tx.id);                                                   /* roll back: record + every stock change */
-    for (const p of applied.reverse()) { try { await updateInventoryQty(p.id, p.currentQty); } catch (_) {} }
-    throw stockErr;
-  }
   const ok = await attachPhoto(tx.id, plate, noteRaw, meta);
-  const exFailed = await saveExtras(plate);
+  const exFailed = await saveExtras(plate, grp);
   await finishSave("serviceSaved", svcPhoto ? ok : undefined, tx.id);
   if (exFailed) setTimeout(() => toast(t("extraPartial", { n: exFailed })), 2200);
 }
+
+Object.assign(I18N.en, { stockChanged: "Stock changed on another device — nothing was saved. Check the quantity and try again" });
+Object.assign(I18N.ar, { stockChanged: "تغيّر المخزون من جهاز آخر — لم يُحفظ شيء. راجع الكمية وحاول مجدداً" });
 
 async function saveSmartForm() {
   if (svcSaving || !svcMode) return;
@@ -3738,25 +3798,22 @@ async function saveSmartForm() {
     if (!res.enough) { toast(t("notEnough", { qty: res.totalAvailable, size: svcSel.size })); return; }
     const head = res.plan[0];
     const note = damaged ? (noteRaw || "Damaged") : noteRaw;
-    const meta = { mode: "change", frontTyreId: head.id, frontSize: svcSel.size, frontQty: qty,
+    const grp = newGroupId();
+    const meta = { mode: "change", grp, frontTyreId: head.id, frontSize: svcSel.size, frontQty: qty,
       frontSources: res.plan.map((p) => ({ id: p.id, location: p.location, qty: p.take })),
       rearTyreId: null, rearSize: null, rearQty: 0, rearSources: [], serviceType: null, specialNote: "" };
     const payloadPlate = plate || (damaged ? "DAMAGED" : "");
-    const { data: tx, error: txErr } = await db.from("transactions").insert(Object.assign({
-      tyre_size: svcSel.size, plate_number: payloadPlate,
-      repair_type: damaged ? null : (svcRepair || null), tyre_condition: damaged ? "damaged" : svcCondition,
-      notes: packTransactionNotes(note, meta), operator: currentUser.username, photo_url: null, quantity: qty, brand: head.brand }, positionFlags())).select().single();
+    /* record + stock deduction in ONE database transaction (RPC save_tyre_change) */
+    const { data: tx, error: txErr } = await db.rpc("save_tyre_change", {
+      p_tx: Object.assign({
+        tyre_size: svcSel.size, plate_number: payloadPlate,
+        repair_type: damaged ? null : (svcRepair || null), tyre_condition: damaged ? "damaged" : svcCondition,
+        notes: packTransactionNotes(note, meta), operator: currentUser.username, quantity: qty, brand: head.brand }, positionFlags()),
+      p_sources: res.plan.map((p) => ({ id: p.id, qty: p.take })) });
+    if (txErr && String(txErr.message).includes("INSUFFICIENT_STOCK")) { toast(t("stockChanged")); return; }
     if (txErr || !tx) throw txErr || new Error(t("saveFailed"));
-    const applied = [];
-    try {
-      for (const p of res.plan) { await updateInventoryQty(p.id, Math.max(0, p.currentQty - p.take)); applied.push(p); }
-    } catch (stockErr) {
-      await db.from("transactions").delete().eq("id", tx.id);
-      for (const p of applied.reverse()) { try { await updateInventoryQty(p.id, p.currentQty); } catch (_) {} }
-      throw stockErr;
-    }
     const ok = await attachPhoto(tx.id, payloadPlate, note, meta);
-    const exFailed = await saveExtras(payloadPlate);
+    const exFailed = await saveExtras(payloadPlate, grp);
     await finishSave(damaged ? "damagedSaved" : "serviceSaved", svcPhoto ? ok : undefined, damaged ? null : tx.id);
     if (exFailed) setTimeout(() => toast(t("extraPartial", { n: exFailed })), 2200);
     const extra = res.plan.slice(1);
@@ -3840,6 +3897,8 @@ Object.assign(I18N.ar, {
   tdPositions: "الأماكن", tdNoPos: "لم تُحدد الأماكن", tdTyres: "{n} إطار",
   tdShare: "مشاركة", tdShareAgain: "جاهز — اضغط مشاركة مرة أخرى", tdShareOffer: "تم الحفظ — مشاركة الخدمة؟", tdShareTitle: "Quality Part X — خدمة"
 });
+Object.assign(I18N.en, { photoRetry: "Retry photo", photoRetrying: "Uploading photo…", photoRetryOk: "Photo saved", shService: "Service", shSize: "Size", shQty: "Qty", shPos: "Position" });
+Object.assign(I18N.ar, { photoRetry: "إعادة رفع الصورة", photoRetrying: "جارٍ رفع الصورة…", photoRetryOk: "تم حفظ الصورة", shService: "Service", shSize: "المقاس", shQty: "عدد", shPos: "بوزيشن" });
 let todayData = null, todayLoading = false, tdSharing = false;
 const tdShareCache = new Map();
 
@@ -3944,20 +4003,34 @@ function renderToday() {
 /* R4: share a service. Photo if there is one, otherwise a generated card; text always travels with it.
    Order: Web Share with file → Web Share text → wa.me. The file is cached so a second tap shares instantly
    (some phones refuse to share after an async fetch; the second tap is then inside the tap gesture). */
-function tdShareLines(d) {
-  const tx = d.tx, L = [];
-  if (d.plate) L.push([t("rpColPlate"), d.plate]);
-  L.push([t("rpColSize"), d.sizeText + (!d.two && d.qty ? " ×" + d.qty : "")]);
-  if (d.cond) L.push([t("rpColCond"), d.cond]);
-  if (d.posList) L.push([t("rpColPos"), d.posList]);
-  if (tx.repair_type) L.push([t("rpColRepair"), tx.repair_type]);
-  if (d.note) L.push([t("rpColNote"), d.note]);
-  L.push([t("rpColOperator"), tx.operator || "—"]);
-  L.push([t("rpColTime"), d.when]);
-  return L;
+/* Rows saved together (tyre change + extra services) share meta.grp; they travel as ONE message and ONE card. */
+function tdGroupRows(tx) {
+  const g = unpackTransactionPayload(tx).meta.grp;
+  if (!g) return [tx];
+  const rows = (todayData || []).filter((x) => unpackTransactionPayload(x).meta.grp === g);
+  if (!rows.some((x) => String(x.id) === String(tx.id))) rows.push(tx);
+  const rank = (x) => (unpackTransactionPayload(x).meta.mode === "service" ? 1 : 0);
+  return rows.sort((a, b) => rank(a) - rank(b) || String(a.created_at).localeCompare(String(b.created_at)));
+}
+function tdShareBlock(tx) {
+  const d = tdDescribe(tx), L = [t("shService")];
+  L.push(d.damaged ? t("tdDamaged") : d.isService ? (serviceTypeLabel(d.meta.serviceType) || t("modeService")) : t("modeChange"));
+  if (!d.isService) L.push(t("shSize") + ": " + d.sizeText);
+  const n = d.isService ? (Number(tx.quantity) || d.keys.length || 1) : (d.qty || 1);
+  L.push(t("shQty") + ": " + n);
+  if (d.posList) L.push(t("shPos") + ": " + d.posList.replace(/ \+ /g, " "));
+  if (!d.isService && d.cond) L.push(t("rpColCond") + ": " + d.cond);
+  if (!d.isService && tx.repair_type) L.push(t("rpColRepair") + ": " + tx.repair_type);
+  return L.join("\n");
 }
 function tdShareText(d) {
-  return t("tdShareTitle") + " (" + d.stLabel + ")\n" + tdShareLines(d).map((r) => r[0] + ": " + r[1]).join("\n");
+  const rows = tdGroupRows(d.tx), head = tdDescribe(rows[0]);
+  const foot = [];
+  const notes = rows.map((r) => tdDescribe(r).note).filter(Boolean);
+  if (notes.length) foot.push(t("rpColNote") + ": " + notes.join(" / "));
+  foot.push(t("rpColOperator") + ": " + (rows[0].operator || "—"));
+  foot.push(t("rpColTime") + ": " + head.when);
+  return (head.plate ? t("rpColPlate") + ": " + head.plate + "\n\n" : "") + rows.map(tdShareBlock).join("\n\n") + "\n\n" + foot.join("\n");
 }
 function tdRoundRect(x, X, Y, w, h, r) {
   x.beginPath(); x.moveTo(X + r, Y);
@@ -3966,70 +4039,76 @@ function tdRoundRect(x, X, Y, w, h, r) {
 }
 /* Share card = header + (service photo if any) + car diagram with the serviced tyres highlighted + details.
    The same picture is what WhatsApp receives, so the car drawing travels with the message. */
-async function tdMakeCardBlob(d, photoBlob) {
+async function tdMakeCardBlob(d0, photoBlob, more) {
   const rtl = currentLang === "ar", W = 800, m = 24, mv = 6, font = "Tahoma, 'Segoe UI', 'Noto Sans Arabic', sans-serif";
-  const stColor = d.st === "err" ? "#ba1a1a" : d.st === "svc" ? "#565e74" : "#006c49";
+  const ds = [d0].concat(more || []);
   let img = null;
   if (photoBlob) { try { img = await createImageBitmap(photoBlob); } catch (e) { console.warn("[share] photo decode failed", e); } }
   /* layout: [photo] then the info rectangle at the bottom (no header bar, no extra lines) */
   /* the whole photo is shown at its own proportions: nothing is cropped, so the plate and the car badge never get cut off */
   const photoH = img ? Math.round(W * img.height / img.width) : 0;
-  const panelH = 176, yPanel = (img ? photoH : 0) + mv;
-  const H = yPanel + panelH + mv;
+  const panelH = 176, y0 = (img ? photoH : 0) + mv;
+  const H = y0 + ds.length * (panelH + mv);
   const c = document.createElement("canvas"); c.width = W; c.height = H;
   const x = c.getContext("2d");
   x.fillStyle = "#f8f9ff"; x.fillRect(0, 0, W, H);                       /* shared cards are always light */
   x.textBaseline = "middle";
   if (img) x.drawImage(img, 0, 0, W, photoH);                             /* full photo, uncropped; the info panel sits BELOW it */
-  /* the rectangle */
-  const px = m, pw = W - m * 2;
-  x.fillStyle = "#ffffff"; tdRoundRect(x, px, yPanel, pw, panelH, 20); x.fill();
-  x.strokeStyle = "#dce2f0"; x.lineWidth = 2; x.stroke();
-  const carW = 108, carH = 152, cx = rtl ? px + 26 : px + pw - 26 - carW, cy = yPanel + (panelH - carH) / 2;
-  x.save(); x.direction = "ltr"; x.textAlign = "center";
-  x.setLineDash([6, 5]); x.lineWidth = 2; x.strokeStyle = "#bfc5d2"; x.fillStyle = "#eef2fa";
-  tdRoundRect(x, cx + 23, cy + 10, carW - 46, carH - 20, 20); x.fill(); x.stroke(); x.setLineDash([]);
-  x.fillStyle = "#8a92a3"; x.font = "bold 13px " + font;
-  x.fillText(String(t("carFront")).toUpperCase(), cx + carW / 2, cy + 30);
-  x.fillText(String(t("carRear")).toUpperCase(), cx + carW / 2, cy + carH - 30);
-  const tw = 29, th = 45, spots = { FL: [cx, cy + 18], FR: [cx + carW - tw, cy + 18], RL: [cx, cy + carH - 18 - th], RR: [cx + carW - tw, cy + carH - 18 - th] };
-  POSITIONS.forEach((pp) => {
-    const on = d.keys.includes(pp.key), pos = spots[pp.short];
-    x.fillStyle = on ? stColor : "#dce2f0"; x.strokeStyle = on ? stColor : "#bfc5d2"; x.lineWidth = 2;
-    tdRoundRect(x, pos[0], pos[1], tw, th, 7); x.fill(); x.stroke();
-    x.fillStyle = on ? "#ffffff" : "#4a5163"; x.font = "bold 15px " + font; x.fillText(pp.short, pos[0] + tw / 2, pos[1] + th / 2);
+  ds.forEach((d, idx) => {
+    const yPanel = y0 + idx * (panelH + mv);
+    const stColor = d.st === "err" ? "#ba1a1a" : d.st === "svc" ? "#565e74" : "#006c49";
+    /* the rectangle */
+    const px = m, pw = W - m * 2;
+    x.fillStyle = "#ffffff"; tdRoundRect(x, px, yPanel, pw, panelH, 20); x.fill();
+    x.strokeStyle = "#dce2f0"; x.lineWidth = 2; x.stroke();
+    const carW = 108, carH = 152, cx = rtl ? px + 26 : px + pw - 26 - carW, cy = yPanel + (panelH - carH) / 2;
+    x.save(); x.direction = "ltr"; x.textAlign = "center";
+    x.setLineDash([6, 5]); x.lineWidth = 2; x.strokeStyle = "#bfc5d2"; x.fillStyle = "#eef2fa";
+    tdRoundRect(x, cx + 23, cy + 10, carW - 46, carH - 20, 20); x.fill(); x.stroke(); x.setLineDash([]);
+    x.fillStyle = "#8a92a3"; x.font = "bold 13px " + font;
+    x.fillText(String(t("carFront")).toUpperCase(), cx + carW / 2, cy + 30);
+    x.fillText(String(t("carRear")).toUpperCase(), cx + carW / 2, cy + carH - 30);
+    const tw = 29, th = 45, spots = { FL: [cx, cy + 18], FR: [cx + carW - tw, cy + 18], RL: [cx, cy + carH - 18 - th], RR: [cx + carW - tw, cy + carH - 18 - th] };
+    POSITIONS.forEach((pp) => {
+      const on = d.keys.includes(pp.key), pos = spots[pp.short];
+      x.fillStyle = on ? stColor : "#dce2f0"; x.strokeStyle = on ? stColor : "#bfc5d2"; x.lineWidth = 2;
+      tdRoundRect(x, pos[0], pos[1], tw, th, 7); x.fill(); x.stroke();
+      x.fillStyle = on ? "#ffffff" : "#4a5163"; x.font = "bold 15px " + font; x.fillText(pp.short, pos[0] + tw / 2, pos[1] + th / 2);
+    });
+    x.restore();
+    /* three lines beside the car: size / positions / count + date & time */
+    const xs = rtl ? px + pw - 30 : px + 30, xe = rtl ? px + 30 : px + pw - 30;      /* start edge, far edge of the text area */
+    const maxW = pw - carW - 26 - 60;
+    const dirOf = (txt) => /[\u0600-\u06FF]/.test(txt) ? "rtl" : "ltr";
+    const put = (txt, size, bold, color, atStart, limit) => {
+      let sz = size; do { x.font = (bold ? "bold " : "") + sz + "px " + font; sz -= 2; } while (x.measureText(txt).width > limit && sz > 12);
+      x.fillStyle = color; x.direction = dirOf(txt);
+      x.textAlign = (atStart ? rtl : !rtl) ? "right" : "left";
+      x.fillText(txt, atStart ? xs : xe, 0);
+    };
+    const posTxt = !d.keys.length ? t("tdNoPos") : d.group ? d.group + " (" + d.posList + ")" : d.posList;
+    const countTxt = d.qty ? t("tdTyres", { n: d.qty }) : (d.isService && Number(d.tx.quantity) ? t("tdTyres", { n: Number(d.tx.quantity) }) : "");
+    const yc = yPanel + panelH / 2, rh = 46;
+    const at = (fn, y) => { x.save(); x.translate(0, y); fn(); x.restore(); };
+    at(() => put(d.sizeText, 34, true, "#0b1c30", true, maxW), yc - rh);
+    at(() => put(posTxt, 28, true, stColor, true, maxW), yc);
+    if (countTxt) at(() => put(countTxt, 26, true, "#0b1c30", true, maxW), yc + rh);
   });
-  x.restore();
-  /* three lines beside the car: size / positions / count + date & time */
-  const xs = rtl ? px + pw - 30 : px + 30, xe = rtl ? px + 30 : px + pw - 30;      /* start edge, far edge of the text area */
-  const maxW = pw - carW - 26 - 60;
-  const dirOf = (txt) => /[\u0600-\u06FF]/.test(txt) ? "rtl" : "ltr";
-  const put = (txt, size, bold, color, atStart, limit) => {
-    let sz = size; do { x.font = (bold ? "bold " : "") + sz + "px " + font; sz -= 2; } while (x.measureText(txt).width > limit && sz > 12);
-    x.fillStyle = color; x.direction = dirOf(txt);
-    x.textAlign = (atStart ? rtl : !rtl) ? "right" : "left";
-    x.fillText(txt, atStart ? xs : xe, 0);
-  };
-  const posTxt = !d.keys.length ? t("tdNoPos") : d.group ? d.group + " (" + d.posList + ")" : d.posList;
-  const countTxt = d.qty ? t("tdTyres", { n: d.qty }) : "";
-  const yc = yPanel + panelH / 2, rh = 46;
-  const at = (fn, y) => { x.save(); x.translate(0, y); fn(); x.restore(); };
-  at(() => put(d.sizeText, 34, true, "#0b1c30", true, maxW), yc - rh);
-  at(() => put(posTxt, 28, true, stColor, true, maxW), yc);
-  if (countTxt) at(() => put(countTxt, 26, true, "#0b1c30", true, maxW), yc + rh);
   return new Promise((resolve, reject) => {
     c.toBlob((b) => b ? resolve(b) : reject(new Error("card")), img ? "image/jpeg" : "image/png", 0.9);
   });
 }
-async function tdPrepareShareFile(d) {
+async function tdPrepareShareFile(d0) {
+  const rows = tdGroupRows(d0.tx), d = tdDescribe(rows[0]), more = rows.slice(1).map(tdDescribe);
+  const pRow = rows.find((r) => r.photo_url);
   let photo = null, blob = null;
-  if (d.tx.photo_url) { try { const r = await fetch(d.tx.photo_url); if (r.ok) photo = await r.blob(); } catch (e) { console.warn("[V2-4] photo fetch for share failed", e); } }
-  try { blob = await tdMakeCardBlob(d, photo); } catch (e) { console.warn("[share] card with photo failed", e); }
+  if (pRow) { try { const r = await fetch(pRow.photo_url); if (r.ok) photo = await r.blob(); } catch (e) { console.warn("[V2-4] photo fetch for share failed", e); } }
+  try { blob = await tdMakeCardBlob(d, photo, more); } catch (e) { console.warn("[share] card with photo failed", e); }
   if (!blob && photo) blob = photo;
-  if (!blob) blob = await tdMakeCardBlob(d, null);
+  if (!blob) blob = await tdMakeCardBlob(d, null, more);
   const type = blob.type && blob.type.indexOf("image/") === 0 ? blob.type : "image/png";
   const ext = type === "image/png" ? "png" : "jpg";
-  return new File([blob], "service-" + String(d.tx.id).slice(0, 8) + "." + ext, { type });
+  return new File([blob], "service-" + String(d0.tx.id).slice(0, 8) + "." + ext, { type });
 }
 async function shareService(id, auto) {
   const tx = (todayData || []).find((x) => String(x.id) === String(id));
