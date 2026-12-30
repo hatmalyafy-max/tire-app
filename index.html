@@ -3853,7 +3853,9 @@ function txPhotoUrl(tx, meta) {   /* photo_url, or rebuild the public link from 
   try { const pp = meta && meta.photoPath; if (pp) { const { data } = db.storage.from("service-photos").getPublicUrl(pp); return (data && data.publicUrl) || ""; } } catch (e) { /* ignore */ }
   return "";
 }
+const shareExtra = new Map();   /* records shown outside Today, so they can be shared */
 function recordCardHtml(tx) {
+  shareExtra.set(String(tx.id), tx);
   const { meta, note } = unpackTransactionPayload(tx);
   const loc = currentLang === "ar" ? "ar" : "en-US";
   const isService = meta.mode === "service";
@@ -3875,7 +3877,7 @@ function recordCardHtml(tx) {
     '<div class="rec-top"><div class="rec-size">' + esc(headline) + '</div><span class="badge neutral">' + esc(when) + "</span></div>" +
     kv(t("lAction"), action) + kv(t("lType"), cond) + kv(t("lQty"), qty) + kv(t("lPos"), pos) +
     (!isService && tx.repair_type ? kv(t("lRepair"), tx.repair_type) : "") +
-    kv(t("lBy"), tx.operator || "—") + (note ? kv(t("lNote"), note) : "") + "</div></div>";
+    kv(t("lBy"), tx.operator || "—") + (note ? kv(t("lNote"), note) : "") + '<button type="button" class="qc-share" data-id="' + esc(tx.id) + '" onclick="shareService(this.dataset.id)">' + (currentLang === "ar" ? "مشاركة" : "Share") + "</button></div></div>";
 }
 function openLightbox(src) { if (!src) return; document.getElementById("img-lightbox-img").src = src; document.getElementById("img-lightbox").classList.add("open"); }
 function closeLightbox() { document.getElementById("img-lightbox").classList.remove("open"); document.getElementById("img-lightbox-img").removeAttribute("src"); }
@@ -4100,9 +4102,10 @@ async function tdMakeCardBlob(d0, photoBlob, more) {
 }
 async function tdPrepareShareFile(d0) {
   const rows = tdGroupRows(d0.tx), d = tdDescribe(rows[0]), more = rows.slice(1).map(tdDescribe);
-  const pRow = rows.find((r) => r.photo_url);
+  const urlOf = (r) => txPhotoUrl(r, unpackTransactionPayload(r).meta);
+  const pRow = rows.find(urlOf);
   let photo = null, blob = null;
-  if (pRow) { try { const r = await fetch(pRow.photo_url); if (r.ok) photo = await r.blob(); } catch (e) { console.warn("[V2-4] photo fetch for share failed", e); } }
+  if (pRow) { try { const r = await fetch(urlOf(pRow)); if (r.ok) photo = await r.blob(); } catch (e) { console.warn("[V2-4] photo fetch for share failed", e); } }
   try { blob = await tdMakeCardBlob(d, photo, more); } catch (e) { console.warn("[share] card with photo failed", e); }
   if (!blob && photo) blob = photo;
   if (!blob) blob = await tdMakeCardBlob(d, null, more);
@@ -4111,7 +4114,7 @@ async function tdPrepareShareFile(d0) {
   return new File([blob], "service-" + String(d0.tx.id).slice(0, 8) + "." + ext, { type });
 }
 async function shareService(id, auto) {
-  const tx = (todayData || []).find((x) => String(x.id) === String(id));
+  const tx = (todayData || []).find((x) => String(x.id) === String(id)) || shareExtra.get(String(id));
   if (!tx || tdSharing) return;
   tdSharing = true;
   const d = tdDescribe(tx), text = tdShareText(d);
@@ -7604,6 +7607,147 @@ document.addEventListener("DOMContentLoaded", async () => {
   showPage("service");   /* landing page = Service (owner request, Oct 18) */
   await restoreSession();   /* V2-STEP 12: saved session → straight in; otherwise the login screen */
 });
+</script>
+<!-- AI CHAT: read-only stock and plate assistant -->
+<style>
+#qc-fab,#qc-send,.qc-share{background:var(--color-primary);color:var(--color-on-primary);border:0;cursor:pointer;font:600 14px inherit}
+#qc-fab{position:fixed;right:16px;bottom:calc(92px + env(safe-area-inset-bottom,0px));width:54px;height:54px;border-radius:50%;z-index:900;box-shadow:0 6px 18px #0004;font-size:22px}
+#qc-box{position:fixed;inset:auto 12px calc(12px + env(safe-area-inset-bottom,0px)) auto;width:min(390px,calc(100vw - 24px));height:min(600px,80dvh);z-index:950;display:none;flex-direction:column;background:var(--color-surface-container-lowest);color:var(--color-on-surface);border:1px solid var(--color-outline-variant);border-radius:18px;overflow:hidden;box-shadow:0 14px 40px #0005}
+#qc-box.open{display:flex}
+.qc-head{display:flex;justify-content:space-between;align-items:center;padding:12px 16px;font-weight:700;background:var(--color-surface-container)}
+.qc-head button{background:none;border:0;color:inherit;font-size:22px;cursor:pointer}
+#qc-log{flex:1;overflow-y:auto;padding:12px;display:flex;flex-direction:column;gap:8px}
+.qc-msg,.qc-card{padding:10px 12px;border-radius:14px;background:var(--color-surface-container-low);flex:none}
+.qc-me{align-self:flex-end;background:var(--color-surface-container-high)}
+.qc-card{border:1px solid var(--color-outline-variant)}
+.qc-card b{font-size:17px}.qc-card img{width:100%;max-height:170px;object-fit:cover;border-radius:10px;margin-top:8px}
+.qc-row{display:flex;justify-content:space-between;gap:8px;padding:4px 0;border-top:1px solid var(--color-outline-variant)}
+.qc-share{padding:8px 16px;border-radius:10px;margin-top:8px;width:100%}
+#qc-form{display:flex;gap:8px;padding:10px}
+#qc-in{flex:1;min-width:0;font-size:16px;padding:10px 12px;border-radius:12px;border:1px solid var(--color-outline-variant);background:transparent;color:inherit}
+#qc-send{padding:0 16px;border-radius:12px}
+</style>
+<button type="button" id="qc-fab" aria-label="Chat">💬</button>
+<div id="qc-box" role="dialog" aria-label="Assistant">
+  <div class="qc-head"><span>المساعد · Assistant</span><button type="button" id="qc-x" aria-label="Close">×</button></div>
+  <div id="qc-log" aria-live="polite"></div>
+  <form id="qc-form"><label id="qc-cam" aria-label="Photo" style="cursor:pointer;font-size:24px;align-self:center">📷<input type="file" id="qc-file" accept="image/*" hidden></label><input id="qc-in" dir="auto" maxlength="200" autocomplete="off" placeholder="اكتب سؤالك… · Ask anything"><button id="qc-send">➤</button></form>
+</div>
+<script>
+(function () {
+  const $ = (id) => document.getElementById(id), found = shareExtra;
+  function parse(text) {
+    const s = text.replace(/[٠-٩]/g, (d) => "٠١٢٣٤٥٦٧٨٩".indexOf(d));
+    const z = s.match(/(?<![A-Za-z\d])([1-3]\d{2})[\s\/\\.\-]*([2-9]\d)[\s\/\\.\-]*(?:z?r[\s\-]*)?([1-2]\d)(?!\d)/i);
+    if (z) return { size: z[1] + z[2] + z[3] };
+    const p = s.match(/\b[A-Z]{2}\d{2}\s?[A-Z]{3}\b/i) || s.match(/\b(?=[A-Z0-9]*\d)(?=[A-Z0-9]*[A-Z])[A-Z0-9]{5,8}\b/i);
+    return p ? { plate: p[0] } : {};
+  }
+  function add(html, cls) {
+    const el = document.createElement("div");
+    el.className = cls || "qc-msg"; el.dir = "auto"; el.innerHTML = html;
+    $("qc-log").appendChild(el); el.scrollIntoView({ block: "nearest" });
+    return el;
+  }
+  const row = (a, b) => '<div class="qc-row"><span>' + esc(a) + "</span><span>" + esc(b) + "</span></div>";
+  async function showSize(key, ar) {
+    const rows = await fetchAllRows("inventory", "*");
+    const hit = rows.filter((r) => normalizeTyreKey(r.size) === key && Number(r.quantity) > 0);
+    const size = formatTyreSizeValue(key) || key;
+    if (!hit.length) return add(esc(ar ? "المقاس " + size + " غير متوفر حالياً" : size + " is not in stock"));
+    const total = hit.reduce((n, r) => n + Number(r.quantity), 0);
+    add("<b>" + esc(size) + "</b><div>" + esc((ar ? "متوفر: " : "In stock: ") + total) + "</div>" +
+      hit.map((r) => row([r.brand, r.location].filter(Boolean).join(" · ") || "—", "× " + r.quantity)).join("") +
+      "<small>" + esc(new Date().toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" })) + "</small>", "qc-card");
+  }
+  async function showPlate(plate, ar) {
+    const norm = normalizePlate(plate);
+    const { data, error } = await db.from("transactions").select("*").ilike("plate_number", "%" + norm.split("").join("%") + "%").order("created_at", { ascending: false }).limit(500);
+    if (error) throw error;
+    const list = (data || []).filter((x) => normalizePlate(x.plate_number) === norm && !String(x.notes || "").startsWith("[[QPX_STOCK:") && String(x.tyre_condition || "").toLowerCase() !== "damaged");
+    if (!list.length) return add(esc(ar ? "لا توجد خدمات لهذه اللوحة " + norm : "No services found for " + norm));
+    add(esc((ar ? "عدد الخدمات: " : "Services: ") + list.length + (list.length > 5 ? (ar ? " (أحدث 5)" : " (latest 5)") : "")));
+    list.slice(0, 5).forEach((tx) => {
+      const { meta } = unpackTransactionPayload(tx), url = txPhotoUrl(tx, meta), service = meta.mode === "service";
+      found.set(String(tx.id), tx);
+      const what = service ? serviceTypeLabel(meta.serviceType) : formatTyreSizeValue(tx.tyre_size);
+      const pos = POSITIONS.filter((p) => tx[p.key]).map((p) => p.short).join(" ");
+      add("<b>" + esc(norm) + "</b>" + row(ar ? "التاريخ" : "Date", new Date(tx.created_at).toLocaleDateString("en-GB")) +
+        row(ar ? "الخدمة" : "Service", what || "—") +
+        (service ? "" : row(ar ? "العدد" : "Tyres", txTyreCount(tx) || tx.quantity || 1)) +
+        (pos ? row(ar ? "الموضع" : "Position", pos) : "") +
+        (url ? '<img src="' + esc(url) + '" alt="" onerror="this.remove()">' : "") +
+        '<button type="button" class="qc-share" data-id="' + esc(tx.id) + '">' + (ar ? "مشاركة" : "Share") + "</button>", "qc-card");
+    });
+  }
+  const history = [];
+  let greeted = false;
+  function greet() {
+    if (greeted) return; greeted = true;
+    const h = new Date().getHours(), name = (currentUser && currentUser.username) || "";
+    add(esc((h < 12 ? "صباح الخير" : "مساء الخير") + " " + name + " 👋 أهلاً بك! اسألني عن أي مقاس، أو أعطني رقم لوحة وأبحث لك عن السيارة.") +
+      "<br>" + esc("Hi! Ask me about a tyre size or a car plate."));
+  }
+  function fallback(text, ar) {   /* used when Groq is unreachable */
+    if (/سيار|لوحة|لوحه|\b(car|plate)\b/i.test(text)) return ar ? "أكيد، اكتب لي رقم اللوحة" : "Sure, what is the plate number?";
+    if (/اهلا|أهلا|هلا|مرحب|سلام|صباح|مساء|\b(hi|hello|hey)\b/i.test(text)) return ar ? "أهلاً وسهلاً 👋 كيف أساعدك؟" : "Hello 👋 How can I help?";
+    if (/شكر|thank/i.test(text)) return ar ? "على الرحب والسعة" : "You're welcome";
+    return ar ? "اكتب المقاس مثل 205/55/16 أو رقم اللوحة" : "Type a size like 205/55/16, or a plate";
+  }
+  async function ask(text) {
+    const ar = /[\u0600-\u06FF]/.test(text) || (!/[a-z]{2}/i.test(text) && currentLang === "ar");
+    let q = parse(text), reply = "";
+    const bare = text.replace(q.plate || /[\d٠-٩\s\/\\.\-]|z?r(?=\s*[\d٠-٩])/gi, "").trim() === "" && (q.size || q.plate);
+    if (!bare) {   /* a sentence: Groq understands it and words the answer; the numbers still come from the database */
+      let data = null;
+      try {
+        const res = await db.functions.invoke("ai-chat", { body: { message: text, history: history.slice(-6) } });
+        if (!res.error) data = res.data;
+      } catch (_) { /* fall back below */ }
+      if (data) { if (!q.size && !q.plate) q = parse(String(data.size || data.plate || "")); reply = String(data.reply || ""); }
+      if (!reply && !q.size && !q.plate) reply = fallback(text, ar);
+    }
+    history.push({ role: "user", content: text });
+    history.push({ role: "assistant", content: JSON.stringify({ size: q.size || "", plate: q.plate || "", reply }) });
+    if (reply) add(esc(reply));
+    if (q.size) return showSize(q.size, ar);
+    if (q.plate) return showPlate(q.plate, ar);
+  }
+  $("qc-fab").onclick = () => { $("qc-box").classList.add("open"); greet(); $("qc-in").focus(); };
+  $("qc-x").onclick = () => $("qc-box").classList.remove("open");
+  $("qc-form").onsubmit = async (e) => {
+    e.preventDefault();
+    const text = $("qc-in").value.trim();
+    if (!text || $("qc-send").disabled) return;
+    $("qc-in").value = ""; $("qc-send").disabled = true; add(esc(text), "qc-msg qc-me");
+    try { await ask(text); }
+    catch (err) { console.error("[chat]", err); add("تعذر الاتصال، حاول مرة أخرى"); }
+    $("qc-send").disabled = false;
+  };
+  $("qc-log").onclick = (e) => {   /* reuse the app's own share card */
+    const b = e.target.closest(".qc-share");
+    if (!b) return;
+    shareService(b.dataset.id);
+  };
+  $("qc-file").onchange = async (e) => {
+    const file = e.target.files && e.target.files[0];
+    e.target.value = "";
+    if (!file || $("qc-send").disabled) return;
+    $("qc-send").disabled = true; $("qc-file").disabled = true;
+    const ar = currentLang === "ar";
+    try {
+      const url = await fileToJpegDataUrl(file);
+      add('<img src="' + esc(url) + '" alt="" style="max-width:180px;border-radius:10px">', "qc-msg qc-me");
+      const wait = add(esc("أقرأ اللوحة… · Reading the plate…"));
+      const plate = cleanPlateText(await readPlate(url));
+      wait.remove();
+      if (!plate) add(esc("لم أستطع قراءة اللوحة، صوّرها أقرب أو اكتب رقمها · Could not read the plate, try closer or type it"));
+      else { add(esc((ar ? "قرأت اللوحة: " : "Plate read: ") + plate)); history.push({ role: "user", content: "plate " + plate }); await showPlate(plate, ar); }
+    } catch (err) { console.error("[chat photo]", err); add(esc("تعذرت قراءة الصورة، اكتب رقم اللوحة · Could not read the photo, type the plate")); }
+    $("qc-send").disabled = false; $("qc-file").disabled = false;
+  };
+  window.qcParse = parse;
+})();
 </script>
 </body>
 </html>
