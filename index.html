@@ -7611,7 +7611,7 @@ document.addEventListener("DOMContentLoaded", async () => {
 <!-- AI CHAT: read-only stock and plate assistant -->
 <style>
 #qc-fab,#qc-send,.qc-share{background:var(--color-primary);color:var(--color-on-primary);border:0;cursor:pointer;font:600 14px inherit}
-#qc-fab{position:fixed;right:16px;bottom:calc(92px + env(safe-area-inset-bottom,0px));width:54px;height:54px;border-radius:50%;z-index:900;box-shadow:0 6px 18px #0004;font-size:22px}
+#qc-fab{position:fixed;z-index:45;inset-inline-end:16px;bottom:calc(var(--nav-h,0px) + 80px + env(safe-area-inset-bottom,0px));width:52px;height:52px;border-radius:50%;box-shadow:0 6px 18px #0004;font-size:22px}
 #qc-box{position:fixed;inset:auto 12px calc(12px + env(safe-area-inset-bottom,0px)) auto;width:min(390px,calc(100vw - 24px));height:min(600px,80dvh);z-index:950;display:none;flex-direction:column;background:var(--color-surface-container-lowest);color:var(--color-on-surface);border:1px solid var(--color-outline-variant);border-radius:18px;overflow:hidden;box-shadow:0 14px 40px #0005}
 #qc-box.open{display:flex}
 .qc-head{display:flex;justify-content:space-between;align-items:center;padding:12px 16px;font-weight:700;background:var(--color-surface-container)}
@@ -7626,12 +7626,20 @@ document.addEventListener("DOMContentLoaded", async () => {
 #qc-form{display:flex;gap:8px;padding:10px}
 #qc-in{flex:1;min-width:0;font-size:16px;padding:10px 12px;border-radius:12px;border:1px solid var(--color-outline-variant);background:transparent;color:inherit}
 #qc-send{padding:0 16px;border-radius:12px}
+.qc-card{align-self:flex-start;width:min(264px,88%);padding:0 14px 12px;border-radius:18px;background:var(--color-surface-container-lowest);box-shadow:0 8px 22px #0002,inset 0 1px 0 #fff3;overflow:hidden;font-size:13px}
+.qc-card>b:first-child{display:block;margin:0 -14px 8px;padding:11px 14px;background:linear-gradient(135deg,var(--color-primary),var(--color-primary-container));color:var(--color-on-primary);font-size:19px;letter-spacing:1px;text-align:center}
+.qc-card>div:not(.qc-row){text-align:center;font-weight:700;margin-bottom:6px}
+.qc-card .qc-row{padding:6px 0}.qc-row span:first-child{opacity:.7}.qc-row span:last-child{font-weight:700}
+.qc-card img{height:120px;border-radius:12px}
+.qc-card small{display:block;text-align:center;opacity:.55;margin-top:6px}
+.qc-card .qc-share{border-radius:999px}
+.qc-pick{cursor:pointer;font-size:22px;align-self:center}
 </style>
 <button type="button" id="qc-fab" aria-label="Chat">💬</button>
 <div id="qc-box" role="dialog" aria-label="Assistant">
   <div class="qc-head"><span>المساعد · Assistant</span><button type="button" id="qc-x" aria-label="Close">×</button></div>
   <div id="qc-log" aria-live="polite"></div>
-  <form id="qc-form"><label id="qc-cam" aria-label="Photo" style="cursor:pointer;font-size:24px;align-self:center">📷<input type="file" id="qc-file" accept="image/*" hidden></label><input id="qc-in" dir="auto" maxlength="200" autocomplete="off" placeholder="اكتب سؤالك… · Ask anything"><button id="qc-send">➤</button></form>
+  <form id="qc-form"><label class="qc-pick" title="Camera">📷<input type="file" class="qc-file" accept="image/*" capture="environment" hidden></label><label class="qc-pick" title="Upload">🖼️<input type="file" class="qc-file" accept="image/*" hidden></label><input id="qc-in" dir="auto" maxlength="200" autocomplete="off" placeholder="اكتب سؤالك… · Ask anything"><button id="qc-send">➤</button></form>
 </div>
 <script>
 (function () {
@@ -7729,11 +7737,12 @@ document.addEventListener("DOMContentLoaded", async () => {
     if (!b) return;
     shareService(b.dataset.id);
   };
-  $("qc-file").onchange = async (e) => {
+  const pickers = document.querySelectorAll(".qc-file"), lock = (v) => pickers.forEach((p) => { p.disabled = v; });
+  const onPick = async (e) => {
     const file = e.target.files && e.target.files[0];
     e.target.value = "";
     if (!file || $("qc-send").disabled) return;
-    $("qc-send").disabled = true; $("qc-file").disabled = true;
+    $("qc-send").disabled = true; lock(true);
     const ar = currentLang === "ar";
     try {
       const url = await fileToJpegDataUrl(file);
@@ -7744,8 +7753,9 @@ document.addEventListener("DOMContentLoaded", async () => {
       if (!plate) add(esc("لم أستطع قراءة اللوحة، صوّرها أقرب أو اكتب رقمها · Could not read the plate, try closer or type it"));
       else { add(esc((ar ? "قرأت اللوحة: " : "Plate read: ") + plate)); history.push({ role: "user", content: "plate " + plate }); await showPlate(plate, ar); }
     } catch (err) { console.error("[chat photo]", err); add(esc("تعذرت قراءة الصورة، اكتب رقم اللوحة · Could not read the photo, type the plate")); }
-    $("qc-send").disabled = false; $("qc-file").disabled = false;
+    $("qc-send").disabled = false; lock(false);
   };
+  pickers.forEach((p) => { p.onchange = onPick; });
   window.qcParse = parse;
 })();
 </script>
